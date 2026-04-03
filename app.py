@@ -2,9 +2,11 @@
 app.py - NAV Incident Triage Assistant
 RAG-powered chatbot for mutual fund NAV data feed incident resolution
 Built with: LangChain + ChromaDB + GPT-4o + Streamlit
+Cloud version - builds vector store in memory at startup from CSV
 """
 
 import os
+import pandas as pd
 import streamlit as st
 from dotenv import load_dotenv
 from langchain_openai import OpenAIEmbeddings, ChatOpenAI
@@ -13,6 +15,7 @@ from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
 from langchain_core.messages import HumanMessage, AIMessage
 from langchain_core.output_parsers import StrOutputParser
 from langchain_core.runnables import RunnablePassthrough
+from langchain_core.documents import Document
 
 load_dotenv()
 
@@ -63,20 +66,57 @@ with st.sidebar:
         st.session_state.chat_history = []
         st.rerun()
 
-# ── Load vector store ─────────────────────────────────────────────────────────
+# ── Load incidents from CSV into Documents ────────────────────────────────────
+def load_documents(csv_path: str) -> list:
+    df = pd.read_csv(csv_path)
+    documents = []
+    for _, row in df.iterrows():
+        content = f"""
+Incident ID: {row['incident_id']}
+Date: {row['date']}
+Fund: {row['fund_name']}
+Feed Source: {row['feed_source']}
+Issue Type: {row['issue_type']}
+Severity: {row['severity']}
+Description: {row['description']}
+Root Cause: {row['root_cause']}
+Resolution: {row['resolution']}
+Resolution Time: {row['resolution_time_mins']} minutes
+        """.strip()
+
+        documents.append(Document(
+            page_content=content,
+            metadata={
+                "incident_id": row['incident_id'],
+                "fund": row['fund_name'],
+                "feed_source": row['feed_source'],
+                "issue_type": row['issue_type'],
+                "severity": row['severity'],
+                "resolution_time_mins": int(row['resolution_time_mins'])
+            }
+        ))
+    return documents
+
+# ── Build in-memory vector store (cached so it only runs once) ────────────────
 @st.cache_resource
 def load_vectorstore():
-    persist_dir = "./chroma_db"
-    if not os.path.exists(persist_dir):
-        st.error("Vector store not found. Please run `python ingest.py` first.")
+    api_key = os.environ.get("OPENAI_API_KEY") or st.secrets.get("OPENAI_API_KEY", "")
+    embeddings = OpenAIEmbeddings(model="text-embedding-3-small", openai_api_key=api_key)
+
+    csv_path = "./data/incidents.csv"
+    if not os.path.exists(csv_path):
+        st.error("incidents.csv not found in data/ folder.")
         st.stop()
-    embeddings = OpenAIEmbeddings(model="text-embedding-3-small")
-    return Chroma(persist_directory=persist_dir, embedding_function=embeddings)
+
+    documents = load_documents(csv_path)
+    vectorstore = Chroma.from_documents(documents=documents, embedding=embeddings)
+    return vectorstore
 
 # ── Build RAG chain ───────────────────────────────────────────────────────────
 @st.cache_resource
 def build_chain(_vectorstore, top_k=3):
-    llm = ChatOpenAI(model="gpt-4o", temperature=0.2)
+    api_key = os.environ.get("OPENAI_API_KEY") or st.secrets.get("OPENAI_API_KEY", "")
+    llm = ChatOpenAI(model="gpt-4o", temperature=0.2, openai_api_key=api_key)
     retriever = _vectorstore.as_retriever(search_kwargs={"k": top_k})
 
     prompt = ChatPromptTemplate.from_messages([
@@ -123,7 +163,9 @@ if "messages" not in st.session_state:
     })
 
 # ── Load resources ────────────────────────────────────────────────────────────
-vectorstore = load_vectorstore()
+with st.spinner("Loading incident knowledge base..."):
+    vectorstore = load_vectorstore()
+
 chain, retriever = build_chain(vectorstore, top_k)
 
 # ── Display chat history ──────────────────────────────────────────────────────
